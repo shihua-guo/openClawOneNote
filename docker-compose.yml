@@ -1,0 +1,37 @@
+services:
+  qdrant:
+    image: qdrant/qdrant:latest
+    restart: unless-stopped
+    ports:
+      - "6333:6333"
+    volumes:
+      - qdrant_data:/qdrant/storage
+
+  embedding:
+    image: vllm/vllm-openai:latest
+    restart: unless-stopped
+    command: >
+      --host 0.0.0.0
+      --port 8001
+      --model /models/Qwen-Embedding
+      --served-model-name qwen-embedding
+    ports:
+      - "8001:8001"
+    volumes:
+      - ./models:/models:ro
+
+  backend:
+    build: ./backend
+    restart: unless-stopped
+    env_file:
+      - ./backend/.env
+    volumes:
+      - ./backend/data:/data
+    depends_on:
+      - qdrant
+      - embedding
+    ports:
+      - "8000:8000"
+
+volumes:
+  qdrant_data:
