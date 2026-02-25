@@ -206,3 +206,473 @@
 - docker-compose（qdrant + backend + vllm embedding + frontend）
 
 （默认按 **Python（FastAPI）** 直接往下写。）
+
+
+下面给你一套**可直接开工的“工程骨架 + 核心伪代码/关键点 + Qdrant schema + OCR 队列/缓存表 + docker-compose”**。我按你之前的设定：**个人 OneDrive + 只索引自己的 notebooks + 本地 OpenAI 兼容 embedding（Qwen）+ 第一期开 OCR + 自动同步可开关 + 手动同步单页接口**来设计。
+
+---
+
+## 1) 后端目录结构（FastAPI 工程骨架）
+
+```text
+onenote-kb/
+├─ backend/
+│  ├─ app/
+│  │  ├─ main.py
+│  │  ├─ core/
+│  │  │  ├─ config.py              # env/配置加载
+│  │  │  ├─ logging.py
+│  │  │  ├─ scheduler.py           # 自动同步开关 + 定时任务
+│  │  │  └─ security.py            # 可选：sync 接口 token 校验
+│  │  ├─ api/
+│  │  │  ├─ deps.py                # DB、Qdrant、Graph client 注入
+│  │  │  ├─ routes/
+│  │  │  │  ├─ search.py           # POST /search
+│  │  │  │  ├─ sync.py             # POST /sync, POST /sync/page/{id}
+│  │  │  │  ├─ settings.py         # GET/PUT /settings
+│  │  │  │  └─ status.py           # GET /health, /sync/status, /logs
+│  │  ├─ db/
+│  │  │  ├─ session.py             # SQLAlchemy engine/session
+│  │  │  ├─ models.py              # ORM 模型
+│  │  │  └─ migrations/            # 可选：Alembic
+│  │  ├─ services/
+│  │  │  ├─ graph_auth.py          # MSAL device code flow + token cache
+│  │  │  ├─ graph_onenote.py       # 列表/拉 content/下载资源
+│  │  │  ├─ parse_onenote.py       # HTML -> text/markdown + resource 提取
+│  │  │  ├─ chunking.py            # 分块策略
+│  │  │  ├─ ocr/
+│  │  │  │  ├─ worker.py           # OCR worker（后台循环取队列）
+│  │  │  │  ├─ engines.py          # PaddleOCR / RapidOCR / PDF 文本提取
+│  │  │  │  └─ pipeline.py         # 资源去重、缓存命中逻辑
+│  │  │  ├─ embeddings.py          # OpenAI 兼容 /v1/embeddings 客户端
+│  │  │  ├─ qdrant_store.py        # collection 创建、upsert、search
+│  │  │  └─ sync_manager.py        # 同步总控（full/incremental/page）
+│  │  ├─ utils/
+│  │  │  ├─ hashing.py             # stable ids / sha256
+│  │  │  ├─ time.py
+│  │  │  └─ retry.py
+│  │  └─ tests/
+│  ├─ pyproject.toml
+│  ├─ Dockerfile
+│  └─ .env.example
+├─ frontend/                        # 你要英文 UI（Next.js/React 任意）
+│  ├─ src/
+│  ├─ Dockerfile
+│  └─ .env.example
+└─ docker-compose.yml
+```
+
+---
+
+## 2) Graph 抓取与增量同步：伪代码 + 关键实现点
+
+### 2.1 核心数据流（full / incremental / single-page 复用）
+
+* “列 pages（轻量元数据）” 和 “拉 page content（重）”分开
+* 增量只对 **lastModifiedDateTime** 变化的 page 拉 content + 重新索引
+* **资源（图片/PDF）**单独下载 → `sha256` 去重 → OCR 缓存复用 → 拼回正文 chunk
+
+### 2.2 OneNote 列表与分页（关键点）
+
+Graph 返回经常带 `@odata.nextLink`，必须循环翻页。
+
+```python
+async def list_pages_by_section(section_id):
+    url = f"/me/onenote/sections/{section_id}/pages?$select=id,title,lastModifiedDateTime,createdDateTime,contentUrl"
+    while url:
+        data = await graph_get(url)
+        for p in data["value"]:
+            yield p
+        url = data.get("@odata.nextLink")  # 可能是完整 URL，需兼容
+```
+
+### 2.3 增量同步（按 section 遍历 pages）
+
+```python
+async def sync_incremental(max_pages: int | None):
+    # 0) 读 settings
+    s = db.get_settings()
+    if not s.auto_sync_enabled and running_from_scheduler:
+        return
+
+    # 1) 列 notebooks/sections（只要你自己的：me/onenote/notebooks）
+    notebooks = await graph.list_notebooks()
+    for nb in notebooks:
+        sections = await graph.list_sections(nb["id"])
+        for sec in sections:
+            async for page_meta in graph.list_pages_by_section(sec["id"]):
+                # 2) 只同步你自己的 notebooks：如果要强约束，可在这里匹配 nb.id 白名单
+                # 3) 增量判断
+                state = db.get_page_state(page_meta["id"])
+                if state and state.last_modified == page_meta["lastModifiedDateTime"] and not state.force_resync:
+                    continue
+
+                # 4) 同步上限（开发期防止吞库）
+                if max_pages is not None and processed >= max_pages:
+                    return
+
+                await sync_one_page(page_meta["id"], with_ocr=s.ocr_enabled)
+                processed += 1
+```
+
+### 2.4 单页同步（你要的测试接口）
+
+`POST /sync/page/{page_id}` 直接走同一个 `sync_one_page(...)`：
+
+```python
+async def sync_one_page(page_id: str, with_ocr: bool):
+    # A) 拉页面 HTML
+    html = await graph.get_page_content_html(page_id)
+
+    # B) parse：提取文本 + 资源列表（图片、PDF）
+    doc = parse_onenote_html(html)  # returns: title, paragraphs, resources[]
+
+    # C) OCR（可开关 + 去重缓存）
+    if with_ocr:
+        ocr_texts = await ocr_pipeline.process_resources(doc.resources)
+        doc.text = merge_ocr_into_text(doc.text, ocr_texts)
+
+    # D) chunking
+    chunks = chunker.split(doc.text, meta={...page meta...})
+
+    # E) embeddings（批量）
+    vectors = await embedder.embed([c.text for c in chunks])
+
+    # F) upsert Qdrant（稳定 id，幂等覆盖）
+    points = []
+    for i, c in enumerate(chunks):
+        pid = stable_point_id(page_id, i)   # sha1/uuid5
+        points.append({
+          "id": pid,
+          "vector": vectors[i],
+          "payload": {
+            "source": "onenote",
+            "page_id": page_id,
+            "page_title": doc.title,
+            "notebook": doc.notebook_name,
+            "section": doc.section_name,
+            "chunk_index": i,
+            "text": c.text,
+            "content_url": doc.content_url,
+            "last_modified": doc.last_modified,
+            "deleted": False,
+            "has_ocr": with_ocr and bool(doc.resources),
+          }
+        })
+    await qdrant.upsert(points)
+
+    # G) 更新状态表
+    db.upsert_page_state(page_id, last_modified=doc.last_modified, content_hash=sha256(html))
+```
+
+### 2.5 软删除策略（关键点）
+
+增量时如果你“列到的 pages”集合里缺了某个 page_id（之前存在），就：
+
+* DB 标记 `deleted=1`
+* Qdrant 同 page 的所有 points：payload `deleted=true`（不物理删除）
+
+---
+
+## 3) Qdrant collection schema（payload 字段与索引建议）
+
+### 3.1 Point 结构（每个 chunk 一个 point）
+
+* **vector**：embedding 向量
+* **payload**（建议最少字段）：
+
+```json
+{
+  "source": "onenote",
+  "page_id": "string",
+  "page_title": "string",
+  "notebook": "string",
+  "section": "string",
+  "chunk_index": 0,
+  "text": "string",
+  "content_url": "string",
+  "last_modified": "2026-02-26T12:34:56Z",
+  "deleted": false,
+  "has_ocr": true
+}
+```
+
+> `text` 放 payload 里是为了前端直接展示 snippet（省一次回源 DB）。如果你担心 payload 过大，也可以把全文放 SQLite，只在 payload 放 snippet。
+
+### 3.2 Collection 创建（示例）
+
+> `VECTOR_SIZE` 取决于你选的 Qwen embedding 模型维度（这里用占位符）。
+
+```bash
+curl -X PUT "http://qdrant:6333/collections/onenote_chunks" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "vectors": { "size": VECTOR_SIZE, "distance": "Cosine" }
+  }'
+```
+
+### 3.3 Payload 索引建议（过滤 + 排序友好）
+
+建议创建索引的字段：
+
+* `page_id`（keyword）
+* `notebook`（keyword）
+* `section`（keyword）
+* `deleted`（bool）
+* `last_modified`（datetime / keyword 视版本能力）
+
+示例（Qdrant API）：
+
+```bash
+# notebook
+curl -X PUT "http://qdrant:6333/collections/onenote_chunks/index" \
+  -H "Content-Type: application/json" \
+  -d '{"field_name":"notebook","field_schema":"keyword"}'
+
+# section
+curl -X PUT "http://qdrant:6333/collections/onenote_chunks/index" \
+  -H "Content-Type: application/json" \
+  -d '{"field_name":"section","field_schema":"keyword"}'
+
+# page_id
+curl -X PUT "http://qdrant:6333/collections/onenote_chunks/index" \
+  -H "Content-Type: application/json" \
+  -d '{"field_name":"page_id","field_schema":"keyword"}'
+
+# deleted
+curl -X PUT "http://qdrant:6333/collections/onenote_chunks/index" \
+  -H "Content-Type: application/json" \
+  -d '{"field_name":"deleted","field_schema":"bool"}'
+```
+
+---
+
+## 4) OCR worker：队列与缓存表设计（SQLite 版，简单好用）
+
+你要 OCR 又要省 token/算力，核心就是 **“资源哈希去重 + OCR 结果缓存 + job 队列”**。
+
+### 4.1 表设计（DDL）
+
+```sql
+-- 全局设置：自动同步开关、OCR 开关、开发期限制
+CREATE TABLE IF NOT EXISTS settings (
+  id INTEGER PRIMARY KEY CHECK (id = 1),
+  auto_sync_enabled INTEGER NOT NULL DEFAULT 0,
+  ocr_enabled INTEGER NOT NULL DEFAULT 1,
+  sync_interval_minutes INTEGER NOT NULL DEFAULT 30,
+  sync_max_pages_per_run INTEGER NOT NULL DEFAULT 10,
+  require_sync_token INTEGER NOT NULL DEFAULT 0,
+  sync_token TEXT
+);
+
+-- 页面状态：增量判断、软删除
+CREATE TABLE IF NOT EXISTS pages_state (
+  page_id TEXT PRIMARY KEY,
+  last_modified TEXT,
+  content_hash TEXT,
+  deleted INTEGER NOT NULL DEFAULT 0,
+  updated_at TEXT NOT NULL
+);
+
+-- 资源缓存：同一资源 sha256 只 OCR 一次
+CREATE TABLE IF NOT EXISTS resources_cache (
+  sha256 TEXT PRIMARY KEY,
+  mime_type TEXT,
+  byte_size INTEGER,
+  ocr_text TEXT,
+  ocr_engine TEXT,
+  ocr_lang TEXT,
+  status TEXT NOT NULL,          -- PENDING | DONE | FAILED
+  error TEXT,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+
+-- OCR Job 队列：worker 从这里取任务
+CREATE TABLE IF NOT EXISTS ocr_jobs (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  page_id TEXT NOT NULL,
+  resource_url TEXT NOT NULL,    -- Graph 下载用（或已下载的本地路径）
+  sha256 TEXT,                   -- 下载后计算并回填
+  mime_type TEXT,
+  status TEXT NOT NULL,          -- QUEUED | RUNNING | DONE | FAILED
+  priority INTEGER NOT NULL DEFAULT 0,
+  attempts INTEGER NOT NULL DEFAULT 0,
+  max_attempts INTEGER NOT NULL DEFAULT 3,
+  error TEXT,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_ocr_jobs_status_priority
+  ON ocr_jobs(status, priority, created_at);
+
+-- 同步运行记录：前端 Status/Logs 页展示
+CREATE TABLE IF NOT EXISTS sync_runs (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  run_type TEXT NOT NULL,        -- incremental | full | single_page
+  page_id TEXT,
+  dry_run INTEGER NOT NULL DEFAULT 0,
+  with_ocr INTEGER NOT NULL DEFAULT 1,
+  pages_processed INTEGER NOT NULL DEFAULT 0,
+  chunks_upserted INTEGER NOT NULL DEFAULT 0,
+  ocr_items_processed INTEGER NOT NULL DEFAULT 0,
+  embeddings_count INTEGER NOT NULL DEFAULT 0,
+  status TEXT NOT NULL,          -- RUNNING | SUCCESS | FAILED
+  error TEXT,
+  started_at TEXT NOT NULL,
+  finished_at TEXT
+);
+```
+
+### 4.2 OCR worker 工作逻辑（关键点）
+
+* 取 `QUEUED` job → 标记 `RUNNING`
+* 下载资源 → 算 sha256
+* 查 `resources_cache`：
+
+  * `DONE`：直接复用
+  * 否则执行 OCR → 写入 cache → job `DONE`
+* 失败重试：`attempts+1`，超过 `max_attempts` 标记 `FAILED`
+
+伪代码：
+
+```python
+async def ocr_worker_loop():
+    while True:
+        job = db.pop_next_ocr_job()  # QUEUED -> RUNNING 原子更新
+        if not job:
+            await asyncio.sleep(0.5)
+            continue
+
+        try:
+            data, mime = await graph.download_resource(job.resource_url)
+            sha = sha256(data)
+
+            cached = db.get_resource_cache(sha)
+            if cached and cached.status == "DONE":
+                db.mark_job_done(job.id, sha, mime)
+                continue
+
+            text = await ocr_engine.run(data, mime_type=mime, lang="zh+en")
+            db.upsert_resource_cache(sha, mime, len(data), text, status="DONE")
+            db.mark_job_done(job.id, sha, mime)
+
+        except Exception as e:
+            db.mark_job_failed_or_retry(job.id, str(e))
+```
+
+---
+
+## 5) docker-compose（qdrant + backend + vllm embedding + frontend）
+
+下面给你一个**能跑的 compose**，embedding 服务按 vLLM OpenAI 兼容方式写（你也可以替换成你自己的 OpenAI 兼容 Qwen embedding 服务）。
+
+> 说明：vLLM 是否用 GPU 取决于你的机器。这里给一个默认 GPU 版本；如果你没 GPU，把 embedding service 换成你自己的 CPU 兼容服务即可。
+
+```yaml
+version: "3.9"
+
+services:
+  qdrant:
+    image: qdrant/qdrant:latest
+    ports:
+      - "6333:6333"
+      - "6334:6334"
+    volumes:
+      - qdrant_data:/qdrant/storage
+    restart: unless-stopped
+
+  backend:
+    build: ./backend
+    env_file:
+      - ./backend/.env
+    depends_on:
+      - qdrant
+      - embedding
+    ports:
+      - "8000:8000"
+    volumes:
+      - backend_data:/data              # sqlite、token cache、临时文件
+    restart: unless-stopped
+
+  # Embedding server (OpenAI-compatible)
+  # 你需要把 Qwen embedding 模型换成你实际使用的，比如 Qwen3-Embedding-0.6B / 4B 等
+  embedding:
+    image: vllm/vllm-openai:latest
+    command: >
+      --model /models/Qwen-Embedding
+      --served-model-name qwen-embedding
+      --host 0.0.0.0
+      --port 8001
+    ports:
+      - "8001:8001"
+    volumes:
+      - ./models:/models:ro
+    environment:
+      - VLLM_LOGGING_LEVEL=INFO
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]
+    restart: unless-stopped
+
+  frontend:
+    build: ./frontend
+    environment:
+      - NEXT_PUBLIC_API_BASE=http://localhost:8000
+    ports:
+      - "3000:3000"
+    depends_on:
+      - backend
+    restart: unless-stopped
+
+volumes:
+  qdrant_data:
+  backend_data:
+```
+
+### backend/.env.example（关键环境变量）
+
+```env
+# Graph / MSAL
+GRAPH_CLIENT_ID=YOUR_AZURE_APP_CLIENT_ID
+GRAPH_TENANT=consumers
+GRAPH_SCOPES=Notes.Read offline_access
+
+# Storage
+SQLITE_PATH=/data/app.db
+TOKEN_CACHE_PATH=/data/msal_token_cache.bin
+
+# Qdrant
+QDRANT_URL=http://qdrant:6333
+QDRANT_COLLECTION=onenote_chunks
+
+# Embeddings (OpenAI-compatible)
+EMBEDDINGS_BASE_URL=http://embedding:8001/v1
+EMBEDDINGS_MODEL=qwen-embedding
+EMBEDDINGS_API_KEY=EMPTY
+
+# Defaults (dev-safe)
+AUTO_SYNC_ENABLED=0
+OCR_ENABLED=1
+SYNC_INTERVAL_MINUTES=30
+SYNC_MAX_PAGES_PER_RUN=10
+REQUIRE_SYNC_TOKEN=0
+SYNC_TOKEN=
+```
+
+---
+
+## 下一步我建议你直接按这个顺序落地（不浪费时间）
+
+1. 后端先把 `/settings`、`/sync/page/{page_id}`、`/search` 跑通（不启用 scheduler）。
+2. Qdrant collection 初始化 + upsert 幂等 OK。
+3. OCR worker 先只跑图片（PDF 先做可选文本提取），验证缓存去重。
+4. 前端加开关（Auto Sync / OCR）+ 单页同步测试输入框。
+5. 最后再开自动同步 scheduler（并默认 OFF）。
+
+如果你想，我可以在你这个骨架基础上把 **`main.py`、各 route 的 request/response schema（Pydantic）**、以及 **sync_manager/ocr_pipeline 的具体代码模板**也补齐到“复制即用”的程度。
